@@ -1,0 +1,134 @@
+name: Sandbox tests and verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to verify (leave empty for CI only)
+        type: string
+        required: false
+permissions:
+  contents: read
+
+jobs:
+  build:
+    outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ inputs.release_tag && '0' || '1' }}
+      - name: Select the source commit
+        id: source
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            [[ "$GITHUB_REF" == "refs/heads/main" ]]
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+            git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+            git checkout --detach "$commit"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - run: python -m pip install build twine
+      - run: python -m build
+      - name: Verify the release tag and package versions
+        if: inputs.release_tag != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: python
+        run: |
+          import os
+          from pathlib import Path
+          from packaging.utils import parse_sdist_filename, parse_wheel_filename
+
+          dist = Path("dist")
+          wheel, = dist.glob("*.whl")
+          sdist, = dist.glob("*.tar.gz")
+          for path, parse in [(wheel, parse_wheel_filename), (sdist, parse_sdist_filename)]:
+              name, version, *_ = parse(path.name)
+              if name != "lockfilesemaphore" or f"v{version}" != os.environ["RELEASE_TAG"]:
+                  raise SystemExit(f"{path.name} does not match the release tag")
+      - run: python -m twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: distributions
+          path: dist/
+          if-no-files-found: error
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
+        python: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+        format: [whl]
+        include:
+          - os: ubuntu-24.04
+            python: '3.12'
+            format: tar.gz
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ needs.build.outputs.source_sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: dist
+      - run: python -m pip install pytest dist/*.${{ matrix.format }}
+      - run: python -m pip check
+      - run: python -I -m pytest -q -rs tests
+  ci-passed:
+    name: ci-passed
+    needs: [build, test]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require the build and every matrix test to pass
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "Build result: $BUILD_RESULT"
+          echo "Test matrix result: $TEST_RESULT"
+          test "$BUILD_RESULT" = "success" && test "$TEST_RESULT" = "success"
+  verify-only:
+    needs: [build, test, ci-passed]
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && github.ref == 'refs/heads/main' && github.repository == 'Marcin-kowalczyk-polenergia/RC-SANDBOX-LFS'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: distributions
+          path: dist
+      - name: Confirm tagged distributions (no upload)
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$SOURCE_SHA" = "$GITHUB_SHA"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,url
+          test -s "$(find dist -name '*.whl' -type f)"
+          test -s "$(find dist -name '*.tar.gz' -type f)"
+          sha256sum dist/*.whl dist/*.tar.gz
+          echo "Verified $RELEASE_TAG at $SOURCE_SHA. No publication step exists." >> "$GITHUB_STEP_SUMMARY"
